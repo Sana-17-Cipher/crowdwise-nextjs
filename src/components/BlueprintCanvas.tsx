@@ -3,9 +3,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { UploadCloud, Layers, Trash2 } from 'lucide-react';
 import { Zone, Point, FlowLink, AIRecommendation } from '@/lib/types';
-import { computeAllRoutes } from '@/lib/pathfinding';
-import { buildFlowLinks } from '@/lib/crowdAI';
-
+import { computeSmartRoutes, SmartRoute } from '@/lib/pathfinding';
 interface BlueprintCanvasProps {
   zones: Zone[];
   onZonesChange?: (zones: Zone[]) => void;
@@ -136,23 +134,12 @@ export default function BlueprintCanvas({ zones, onZonesChange, showRoutes = fal
 
     // Draw AI routes
     if (showRoutes && internalZones.length >= 2) {
-      const links = buildFlowLinks(internalZones);
-      drawFlowLinks(ctx, links, haltedZoneIds);
-
-      // Compute and draw actual pathfinding routes
-      const routes = computeAllRoutes(internalZones, canvas.width, canvas.height);
-      routes.forEach(route => {
-        const fromZone = internalZones.find(z => z.id === route.fromId);
-        const toZone = internalZones.find(z => z.id === route.toId);
-        const avgFill = fromZone && toZone
-          ? ((fromZone.currentCount / fromZone.capacity) + (toZone.currentCount / toZone.capacity)) / 2
-          : 0;
-
-        const isHalted = haltedZoneIds.has(route.fromId) || haltedZoneIds.has(route.toId);
-        drawRoute(ctx, route.path, avgFill, isHalted);
-      });
+      const smartRoutes = computeSmartRoutes(internalZones, canvas.width, canvas.height)
+      smartRoutes.forEach(route => {
+        const isHalted = haltedZoneIds.has(route.fromId) || haltedZoneIds.has(route.toId)
+        drawSmartRoute(ctx, route, isHalted)
+      })
     }
-
     // Draw suggested zones from AI recommendations
     const createRecs = recommendations.filter(r => r.type === 'create_zone' && r.suggestedZoneRect);
     createRecs.forEach(rec => {
@@ -287,30 +274,30 @@ export default function BlueprintCanvas({ zones, onZonesChange, showRoutes = fal
 
           {/* Invisible click overlay for zone labels to toggle types */}
           <div className="absolute inset-0 pointer-events-none">
-             {internalZones.map(zone => (
-               <button
-                 key={zone.id}
-                 style={{ 
-                   pointerEvents: 'auto',
-                   position: 'absolute', 
-                   left: zone.rect.x, 
-                   top: zone.rect.y - 24, 
-                   width: Math.max(70, zone.name.length * 8 + 16), 
-                   height: 20,
-                   opacity: 0
-                 }}
-                 onClick={(e) => {
-                    e.stopPropagation();
-                    const nextType: Zone['type'] = 
-                      zone.type === 'entrance' ? 'normal' : 
+            {internalZones.map(zone => (
+              <button
+                key={zone.id}
+                style={{
+                  pointerEvents: 'auto',
+                  position: 'absolute',
+                  left: zone.rect.x,
+                  top: zone.rect.y - 24,
+                  width: Math.max(70, zone.name.length * 8 + 16),
+                  height: 20,
+                  opacity: 0
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const nextType: Zone['type'] =
+                    zone.type === 'entrance' ? 'normal' :
                       zone.type === 'normal' ? 'exit' : 'entrance';
-                    const updated = internalZones.map(z => z.id === zone.id ? { ...z, type: nextType } : z);
-                    setInternalZones(updated);
-                    onZonesChange?.(updated);
-                 }}
-                 title="Click to toggle: Entrance -> Normal -> Exit"
-               />
-             ))}
+                  const updated = internalZones.map(z => z.id === zone.id ? { ...z, type: nextType } : z);
+                  setInternalZones(updated);
+                  onZonesChange?.(updated);
+                }}
+                title="Click to toggle: Entrance -> Normal -> Exit"
+              />
+            ))}
           </div>
         </div>
       )}
@@ -341,7 +328,7 @@ function drawZone(ctx: CanvasRenderingContext2D, zone: Zone) {
   ctx.fillStyle = '#000';
   ctx.font = 'bold 9px sans-serif';
   ctx.fillText(zone.name, zone.rect.x + 6, zone.rect.y - 12);
-  
+
   // Icon/Indicator for type
   ctx.font = '8px sans-serif';
   const typeText = zone.type.toUpperCase();
@@ -355,62 +342,65 @@ function drawZone(ctx: CanvasRenderingContext2D, zone: Zone) {
   ctx.fillText(`${fillPct}%`, zone.rect.x + zone.rect.width / 2, zone.rect.y + zone.rect.height / 2 + 5);
   ctx.textAlign = 'start';
 }
+function drawSmartRoute(ctx: CanvasRenderingContext2D, route: SmartRoute, isHalted: boolean) {
+  if (route.path.length < 2) return
 
-function drawFlowLinks(ctx: CanvasRenderingContext2D, links: FlowLink[], haltedZoneIds: Set<string>) {
-  links.forEach(link => {
-    const isHalted = haltedZoneIds.has(link.from) || haltedZoneIds.has(link.to);
-    
-    const colors: Record<string, string> = {
-      low: 'rgba(50,215,75,0.3)',
-      medium: 'rgba(255,214,10,0.4)',
-      high: 'rgba(255,149,0,0.5)',
-      critical: 'rgba(255,69,58,0.6)',
-    };
-    ctx.strokeStyle = isHalted ? 'rgba(255, 69, 58, 0.8)' : (colors[link.congestionLevel] || colors.low);
-    ctx.lineWidth = isHalted ? 4 : (link.congestionLevel === 'critical' ? 3 : 2);
-    ctx.setLineDash(isHalted ? [10, 5] : [4, 6]);
-    ctx.beginPath();
-    ctx.moveTo(link.fromCenter.x, link.fromCenter.y);
-    ctx.lineTo(link.toCenter.x, link.toCenter.y);
-    ctx.stroke();
+  const color = isHalted ? '#ff453a' : route.color
 
-    if (isHalted) {
-      const mx = (link.fromCenter.x + link.toCenter.x) / 2;
-      const my = (link.fromCenter.y + link.toCenter.y) / 2;
-      ctx.fillStyle = '#ff453a';
-      ctx.font = 'bold 10px sans-serif';
-      ctx.fillText('HALTED', mx - 20, my - 5);
-    }
-    ctx.setLineDash([]);
-  });
-}
+  // Draw path
+  ctx.beginPath()
+  ctx.moveTo(route.path[0].x, route.path[0].y)
 
-function drawRoute(ctx: CanvasRenderingContext2D, path: Point[], avgFill: number, isHalted: boolean) {
-  if (path.length < 2) return;
-
-  let color = isHalted ? '#ff453a' : '#0070f3';
-  if (avgFill >= 0.8) color = '#ff453a';
-  else if (avgFill >= 0.5) color = '#ffd60a';
-  else if (avgFill >= 0.3) color = '#00dfd8';
-
-  ctx.beginPath();
-  ctx.moveTo(path[0].x, path[0].y);
-  for (let i = 1; i < path.length; i++) {
-    ctx.lineTo(path[i].x, path[i].y);
+  // Smooth path with curves
+  for (let i = 1; i < route.path.length - 1; i++) {
+    const midX = (route.path[i].x + route.path[i + 1].x) / 2
+    const midY = (route.path[i].y + route.path[i + 1].y) / 2
+    ctx.quadraticCurveTo(route.path[i].x, route.path[i].y, midX, midY)
   }
-  ctx.shadowColor = color;
-  ctx.shadowBlur = 12;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = isHalted ? 4 : 3;
-  ctx.setLineDash(isHalted ? [12, 8] : []);
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-  ctx.stroke();
-  ctx.setLineDash([]);
+  ctx.lineTo(route.path[route.path.length - 1].x, route.path[route.path.length - 1].y)
 
-  // Inner white line
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
+  ctx.shadowColor = color
+  ctx.shadowBlur = 10
+  ctx.strokeStyle = color
+  ctx.lineWidth = route.type === 'evacuate' ? 4 : 2.5
+  ctx.setLineDash(route.dashed ? [8, 5] : [])
+  ctx.lineJoin = 'round'
+  ctx.lineCap = 'round'
+  ctx.stroke()
+  ctx.setLineDash([])
+  ctx.shadowBlur = 0
+
+  // Arrowhead at end
+  const last = route.path[route.path.length - 1]
+  const secondLast = route.path[route.path.length - 2]
+  const angle = Math.atan2(last.y - secondLast.y, last.x - secondLast.x)
+  const arrowSize = route.type === 'evacuate' ? 14 : 11
+
+  ctx.fillStyle = color
+  ctx.beginPath()
+  ctx.moveTo(last.x, last.y)
+  ctx.lineTo(last.x - arrowSize * Math.cos(angle - 0.4), last.y - arrowSize * Math.sin(angle - 0.4))
+  ctx.lineTo(last.x - arrowSize * Math.cos(angle + 0.4), last.y - arrowSize * Math.sin(angle + 0.4))
+  ctx.closePath()
+  ctx.fill()
+
+  // Label at midpoint
+  const mid = route.path[Math.floor(route.path.length / 2)]
+  const label = isHalted ? 'HALTED' : route.label
+
+  // Label background pill
+  ctx.font = 'bold 9px sans-serif'
+  const textWidth = ctx.measureText(label).width
+  const px = mid.x - textWidth / 2 - 6
+  const py = mid.y - 18
+
+  ctx.fillStyle = 'rgba(0,0,0,0.75)'
+  ctx.beginPath()
+  ctx.roundRect(px, py, textWidth + 12, 16, 4)
+  ctx.fill()
+
+  ctx.fillStyle = color
+  ctx.textAlign = 'center'
+  ctx.fillText(label, mid.x, mid.y - 7)
+  ctx.textAlign = 'start'
 }

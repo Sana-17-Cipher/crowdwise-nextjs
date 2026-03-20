@@ -28,7 +28,7 @@ export function buildFlowLinks(zones: Zone[], proximityThreshold = 400): FlowLin
 
       if (dist <= proximityThreshold) {
         const avgFill = ((zones[i].currentCount / zones[i].capacity) + (zones[j].currentCount / zones[j].capacity)) / 2;
-        
+
         let congestionLevel: FlowLink['congestionLevel'] = 'low';
         if (avgFill >= 0.8) congestionLevel = 'critical';
         else if (avgFill >= 0.6) congestionLevel = 'high';
@@ -68,7 +68,7 @@ export function recordDensitySnapshot(zones: Zone[]) {
       densityHistory[zone.id] = [];
     }
     densityHistory[zone.id].push({ time: now, count: zone.currentCount });
-    
+
     // Keep only last N entries
     if (densityHistory[zone.id].length > HISTORY_WINDOW) {
       densityHistory[zone.id] = densityHistory[zone.id].slice(-HISTORY_WINDOW);
@@ -92,7 +92,7 @@ export function generatePredictions(zones: Zone[]): AIPrediction[] {
   return zones.map(zone => {
     const fillPercent = zone.capacity > 0 ? (zone.currentCount / zone.capacity) * 100 : 0;
     const rate = getRateOfChange(zone.id);
-    
+
     let trend: AIPrediction['trend'] = 'stable';
     if (rate > 2) trend = 'rising';
     else if (rate < -2) trend = 'falling';
@@ -126,121 +126,175 @@ export function generatePredictions(zones: Zone[]): AIPrediction[] {
 // --- Smart Recommendations ---
 
 export function generateRecommendations(zones: Zone[], canvasWidth: number, canvasHeight: number): AIRecommendation[] {
-  const recommendations: AIRecommendation[] = [];
+  const recommendations: AIRecommendation[] = []
 
-  const dangerZones = zones.filter(z => z.status === 'danger');
-  const warningZones = zones.filter(z => z.status === 'warning');
-  const safeZones = zones.filter(z => z.status === 'safe');
+  const dangerZones = zones.filter(z => z.status === 'danger')
+  const warningZones = zones.filter(z => z.status === 'warning')
+  const safeZones = zones.filter(z => z.status === 'safe')
+  const predictions = generatePredictions(zones)
 
-  // For each danger zone, generate recommendations
   for (const dz of dangerZones) {
-    const fillPct = Math.round((dz.currentCount / dz.capacity) * 100);
+    const fillPct = Math.round((dz.currentCount / dz.capacity) * 100)
+    const pred = predictions.find(p => p.zoneId === dz.id)
+    const dzCenter = getZoneCenter(dz)
 
-    // Find adjacent zones that could absorb crowd
-    const dzCenter = getZoneCenter(dz);
+    // Find nearest safe zone to divert to
     const nearbySafe = safeZones
-      .map(sz => ({ zone: sz, dist: distance(dzCenter, getZoneCenter(sz)) }))
-      .filter(s => s.dist < 500)
-      .sort((a, b) => a.dist - b.dist);
+      .map(sz => ({
+        zone: sz,
+        dist: distance(dzCenter, getZoneCenter(sz)),
+        spare: sz.capacity - sz.currentCount,
+      }))
+      .filter(s => s.dist < 600)
+      .sort((a, b) => a.dist - b.dist)
 
-    // Recommendation: Divert to nearest safe zone
-    if (nearbySafe.length > 0) {
-      const target = nearbySafe[0].zone;
-      const spareCapacity = target.capacity - target.currentCount;
-      recommendations.push({
-        id: `rec-divert-${dz.id}-${Date.now()}`,
-        type: 'divert_crowd',
-        severity: 'critical',
-        title: `Divert crowd from ${dz.name} → ${target.name}`,
-        description: `${dz.name} is at ${fillPct}% capacity. Route overflow to ${target.name} which has ${spareCapacity} spare capacity.`,
-        targetZoneId: dz.id,
-        divertToZoneId: target.id,
-      });
+    const target = nearbySafe[0]
+
+    // Calculate specific numbers
+    const excessPeople = dz.currentCount - Math.floor(dz.capacity * 0.7)
+    const entryReduction = Math.min(80, Math.round((fillPct - 70) * 1.5))
+    const officersNeeded = Math.min(6, Math.ceil(excessPeople / 50))
+    const minutesToCritical = pred?.predictedTimeToDanger ?? null
+
+    const actions: string[] = []
+
+    // Action 1 — reduce entry flow
+    actions.push(
+      `Reduce entry flow at ${dz.name} gate to ${Math.max(20, 100 - entryReduction)} people/min for next ${minutesToCritical ? Math.min(15, minutesToCritical + 2) : 10} minutes`
+    )
+
+    // Action 2 — divert to nearest safe zone
+    if (target) {
+      actions.push(
+        `Redirect crowd to ${target.zone.name} — currently at ${Math.round((target.zone.currentCount / target.zone.capacity) * 100)}% with ${target.spare} spare capacity`
+      )
     }
 
-    // Recommendation: Halt entry from connected zones or external
-    if (dz.type === 'entrance') {
+    // Action 3 — activate overflow queuing
+    if (fillPct >= 85) {
+      actions.push(
+        `Activate overflow queuing area adjacent to ${dz.name} — estimated ${excessPeople} people need redirection`
+      )
+    }
+
+    // Action 4 — deploy personnel
+    actions.push(
+      `Deploy ${officersNeeded} additional personnel to ${dz.name} for crowd control and active redirection`
+    )
+
+    // Action 5 — announcement
+    actions.push(
+      `Broadcast dispersal announcement in Hindi, English, and Marathi via PA system at ${dz.name} and surrounding zones`
+    )
+
+    // Action 6 — time warning
+    if (minutesToCritical && minutesToCritical <= 10) {
+      actions.push(
+        `URGENT: Situation will reach critical threshold in ~${minutesToCritical} minutes — execute immediately`
+      )
+    }
+
+    recommendations.push({
+      id: `rec-danger-${dz.id}-${Date.now()}`,
+      type: 'divert_crowd',
+      severity: 'critical',
+      title: `${dz.name} at ${fillPct}% — Immediate Intervention Required`,
+      description: actions.map((a, i) => `${i + 1}. ${a}`).join('\n'),
+      targetZoneId: dz.id,
+      divertToZoneId: target?.zone.id,
+    })
+
+    // Halt entry recommendation
+    if (dz.type === 'entrance' || fillPct >= 90) {
       recommendations.push({
-        id: `rec-halt-ext-${dz.id}-${Date.now()}`,
+        id: `rec-halt-${dz.id}-${Date.now()}`,
         type: 'halt_entry',
         severity: 'critical',
         title: `Halt External Entry at ${dz.name}`,
-        description: `${dz.name} (Entrance) is at ${fillPct}% capacity. Halt new visitor entry at the perimeter gates until density drops.`,
+        description: [
+          `1. Close entry gates at ${dz.name} perimeter immediately`,
+          `2. Current occupancy ${dz.currentCount}/${dz.capacity} — ${excessPeople} people over safe limit`,
+          `3. Hold incoming visitors at pre-entry holding area until density drops below 70%`,
+          `4. Estimated wait before re-opening: ${Math.ceil(excessPeople / 30)} minutes at normal exit rate`,
+          `5. Assign ${Math.max(2, officersNeeded - 1)} officers to manage holding queue`,
+        ].join('\n'),
         targetZoneId: dz.id,
-      });
-    } else {
-      // Find connected zones that flow INTO this danger zone
-      const connectedZones = zones.filter(z => {
-        if (z.id === dz.id) return false;
-        const dist = distance(getZoneCenter(z), dzCenter);
-        if (dist > 400) return false;
-        
-        // Logical flow check: cz -> dz
-        // Entrances flow to Normal/Exit. Normal flows to Exit.
-        if (z.type === 'entrance' && (dz.type === 'normal' || dz.type === 'exit')) return true;
-        if (z.type === 'normal' && dz.type === 'exit') return true;
-        
-        // Bidirectional fallback if types are same (maybe they are just adjacent normal zones)
-        if (z.type === dz.type) {
-           // Use index as a tie-breaker for flow direction if types same
-           const zIdx = zones.indexOf(z);
-           const dzIdx = zones.indexOf(dz);
-           return zIdx < dzIdx;
-        }
-
-        return false;
-      });
-
-      for (const cz of connectedZones) {
-        if (cz.currentCount > cz.capacity * 0.2) {
-          recommendations.push({
-            id: `rec-halt-${cz.id}-${dz.id}-${Date.now()}`,
-            type: 'halt_entry',
-            severity: 'critical',
-            title: `Halt entry: ${cz.name} → ${dz.name}`,
-            description: `Block crowd flow from ${cz.name} into ${dz.name} (at ${fillPct}% capacity). Redirect ${cz.name} visitors to alternate routes.`,
-            targetZoneId: dz.id,
-          });
-          break; // One halt recommendation per danger zone
-        }
-      }
-    }
-
-    // Recommendation: Create overflow zone if no safe zones nearby
-    if (nearbySafe.length === 0) {
-      const suggested = findFreeSpaceForZone(zones, canvasWidth, canvasHeight, dzCenter);
-      if (suggested) {
-        recommendations.push({
-          id: `rec-create-${dz.id}-${Date.now()}`,
-          type: 'create_zone',
-          severity: 'warning',
-          title: `Create overflow zone near ${dz.name}`,
-          description: `No nearby zones with spare capacity. Suggest creating a new zone at position (${suggested.x}, ${suggested.y}) with dimensions ${suggested.width}×${suggested.height} to absorb overflow.`,
-          targetZoneId: dz.id,
-          suggestedZoneRect: suggested,
-        });
-      }
+      })
     }
   }
 
-  // For warning zones, give early alerts
+  // Warning zone recommendations — early action
   for (const wz of warningZones) {
-    const fillPct = Math.round((wz.currentCount / wz.capacity) * 100);
-    const prediction = generatePredictions([wz])[0];
-    
-    if (prediction.predictedTimeToDanger && prediction.predictedTimeToDanger < 10) {
+    const fillPct = Math.round((wz.currentCount / wz.capacity) * 100)
+    const pred = predictions.find(p => p.zoneId === wz.id)
+
+    if (!pred) continue
+
+    const minutesToDanger = pred.predictedTimeToDanger
+    const ratePerMin = pred.rateOfChange
+
+    if (minutesToDanger !== null && minutesToDanger <= 15) {
+      const wzCenter = getZoneCenter(wz)
+      const nearbySafe = safeZones
+        .map(sz => ({
+          zone: sz,
+          spare: sz.capacity - sz.currentCount,
+          dist: distance(wzCenter, getZoneCenter(sz)),
+        }))
+        .filter(s => s.dist < 600)
+        .sort((a, b) => a.dist - b.dist)
+
+      const target = nearbySafe[0]
+      const peopleToMove = Math.ceil(ratePerMin * minutesToDanger * 0.4)
+
       recommendations.push({
         id: `rec-warn-${wz.id}-${Date.now()}`,
         type: 'divert_crowd',
         severity: 'warning',
-        title: `${wz.name} approaching danger`,
-        description: `${wz.name} is at ${fillPct}% and rising. Estimated ${prediction.predictedTimeToDanger} min to DANGER. Consider preemptive crowd diversion.`,
+        title: `${wz.name} reaching danger in ~${minutesToDanger} min — Preemptive Action`,
+        description: [
+          `1. ${wz.name} is at ${fillPct}% and rising at ${ratePerMin > 0 ? '+' : ''}${ratePerMin} people/min`,
+          `2. Predicted to hit DANGER threshold in approximately ${minutesToDanger} minutes`,
+          target
+            ? `3. Begin preemptive diversion of ~${peopleToMove} people to ${target.zone.name} (${target.spare} spare capacity)`
+            : `3. No nearby safe zones found — consider creating overflow area`,
+          `4. Reduce incoming flow by 30% now to stabilise density before it escalates`,
+          `5. Position 1-2 officers at ${wz.name} entry points for proactive guidance`,
+        ].join('\n'),
         targetZoneId: wz.id,
-      });
+        divertToZoneId: target?.zone.id,
+      })
     }
   }
 
-  return recommendations;
+  // Suggest overflow zone if no safe zones exist at all
+  if (safeZones.length === 0 && zones.length > 0) {
+    const mostCrowded = [...zones].sort((a, b) =>
+      (b.currentCount / b.capacity) - (a.currentCount / a.capacity)
+    )[0]
+    const center = getZoneCenter(mostCrowded)
+    const suggested = findFreeSpaceForZone(zones, canvasWidth, canvasHeight, center)
+
+    if (suggested) {
+      recommendations.push({
+        id: `rec-create-overflow-${Date.now()}`,
+        type: 'create_zone',
+        severity: 'warning',
+        title: `No Safe Zones Available — Create Overflow Area`,
+        description: [
+          `1. All active zones are at WARNING or DANGER status`,
+          `2. Suggest creating an overflow zone at coordinates (${Math.round(suggested.x)}, ${Math.round(suggested.y)})`,
+          `3. Estimated capacity of new zone: ${Math.floor((suggested.width * suggested.height) / 100)} people`,
+          `4. Deploy barriers and signage to guide crowd to new zone`,
+          `5. Assign minimum 2 officers to manage new overflow area`,
+        ].join('\n'),
+        targetZoneId: mostCrowded.id,
+        suggestedZoneRect: suggested,
+      })
+    }
+  }
+
+  return recommendations
 }
 
 // Find an empty space on the canvas for a suggested new zone
@@ -271,7 +325,7 @@ function findFreeSpaceForZone(
     // Check no overlap with existing zones
     const overlaps = zones.some(z => {
       return !(candidateX + zoneW < z.rect.x || candidateX > z.rect.x + z.rect.width ||
-               candidateY + zoneH < z.rect.y || candidateY > z.rect.y + z.rect.height);
+        candidateY + zoneH < z.rect.y || candidateY > z.rect.y + z.rect.height);
     });
 
     if (!overlaps) {
